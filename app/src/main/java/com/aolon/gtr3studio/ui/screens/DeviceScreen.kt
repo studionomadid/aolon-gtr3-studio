@@ -154,9 +154,73 @@ fun DeviceScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        InfoBox("Baterai", bleState.batteryPercent?.let { "$it%" } ?: "—", Modifier.weight(1f))
-                        InfoBox("HR", bleState.heartRateBpm?.let { "$it bpm" } ?: "—", Modifier.weight(1f))
+                        InfoBox(
+                            "Baterai",
+                            bleState.batteryPercent?.let { "$it%${if (bleState.isCharging) " ⚡" else ""}" } ?: "—",
+                            Modifier.weight(1f)
+                        )
+                        InfoBox("Langkah", bleState.stepsToday?.toString() ?: "—", Modifier.weight(1f))
                         InfoBox("FW", bleState.firmwareRevision ?: "—", Modifier.weight(1f))
+                    }
+                    if (bleState.isGloryFitProtocol) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    bleManager.refreshWatchTelemetry()
+                                    onMessage("Membaca Firmware, Baterai, Langkah & Dial Config...")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Sync Data", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    bleManager.syncWatchTime()
+                                    onMessage("Mengirim waktu HP ke Aolon GTR3 (A3)")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Sync Waktu", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    bleManager.queryDialConfig()
+                                    onMessage("Meminta Online Dial Config (26 01)...")
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Cek Dial", fontSize = 11.sp)
+                            }
+                        }
+                        if (bleState.dialConfigHex != null) {
+                            Text(
+                                "Dial Config (26 01): ${bleState.dialConfigHex}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = WatchGreen,
+                                    fontSize = 10.sp
+                                )
+                            )
+                        }
+                        if (bleState.featureBitmapHex != null) {
+                            Text(
+                                "Features (33F1): ${bleState.featureBitmapHex}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = TextSecondary,
+                                    fontSize = 10.sp
+                                )
+                            )
+                        }
                     }
                     if (!bleState.manufacturerName.isNullOrBlank() || !bleState.modelNumber.isNullOrBlank()) {
                         Text(

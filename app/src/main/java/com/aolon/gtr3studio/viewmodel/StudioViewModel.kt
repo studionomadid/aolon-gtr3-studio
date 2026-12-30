@@ -58,7 +58,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _telemetry.update { current ->
                     current.copy(
                         batteryPercent = ble.batteryPercent ?: current.batteryPercent,
-                        heartRateBpm = ble.heartRateBpm ?: current.heartRateBpm
+                        heartRateBpm = ble.heartRateBpm ?: current.heartRateBpm,
+                        steps = ble.stepsToday ?: current.steps
                     )
                 }
             }

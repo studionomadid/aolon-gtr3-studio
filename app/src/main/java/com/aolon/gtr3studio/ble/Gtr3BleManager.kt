@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.ArrayDeque
+import java.util.Calendar
 import java.util.UUID
 
 data class ScannedWatch(
@@ -56,15 +57,29 @@ data class BleUiState(
     val connectedDeviceName: String? = null,
     val connectedDeviceAddress: String? = null,
     val isAppleDeviceWarning: Boolean = false,
+    val isGloryFitProtocol: Boolean = false,
+    val mtuSize: Int = 23,
     val batteryPercent: Int? = null,
+    val isCharging: Boolean = false,
     val heartRateBpm: Int? = null,
+    val stepsToday: Int? = null,
     val manufacturerName: String? = null,
     val modelNumber: String? = null,
     val firmwareRevision: String? = null,
+    val featureBitmapHex: String? = null,
+    val maxDataPacketLen: Int? = null,
+    val dialConfigHex: String? = null,
     val services: List<DiscoveredService> = emptyList(),
     val logLines: List<String> = emptyList(),
     val lastError: String? = null
 )
+
+private sealed interface GattTask {
+    data class Read(val ch: BluetoothGattCharacteristic) : GattTask
+    data class EnableNotify(val ch: BluetoothGattCharacteristic) : GattTask
+    data class Write(val ch: BluetoothGattCharacteristic, val payload: ByteArray, val noResponse: Boolean, val label: String) : GattTask
+    data class RequestMtu(val mtu: Int) : GattTask
+}
 
 class Gtr3BleManager(private val context: Context) {
 
@@ -72,8 +87,16 @@ class Gtr3BleManager(private val context: Context) {
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager?.adapter
+
     private var activeGatt: BluetoothGatt? = null
-    private val readQueue = ArrayDeque<BluetoothGattCharacteristic>()
+    private var cmdWriteChar: BluetoothGattCharacteristic? = null   // 000033f1
+    private var cmdNotifyChar: BluetoothGattCharacteristic? = null  // 000033f2
+    private var dataWriteChar: BluetoothGattCharacteristic? = null  // 000034f1
+    private var dataNotifyChar: BluetoothGattCharacteristic? = null // 000034f2
+
+    private val gattQueue = ArrayDeque<GattTask>()
+    private var isQueueBusy = false
+    private var latestStepsAccumulator = 0
 
     private val _state = MutableStateFlow(
         BleUiState(
@@ -131,7 +154,7 @@ class Gtr3BleManager(private val context: Context) {
 
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    appendLog("Terhubung ke $deviceName (${gatt.device.address}), memulai discoverServices()")
+                    appendLog("Terhubung ke $deviceName (${gatt.device.address}), discovering services...")
                     _state.update {
                         it.copy(
                             connectionStatus = "Terhubung — membaca layanan GATT...",
@@ -146,7 +169,7 @@ class Gtr3BleManager(private val context: Context) {
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     appendLog("Koneksi terputus (status=$status)")
-                    readQueue.clear()
+                    resetSessionRefs()
                     activeGatt?.close()
                     activeGatt = null
                     _state.update {
@@ -154,11 +177,19 @@ class Gtr3BleManager(private val context: Context) {
                             connectionStatus = "Terputus",
                             connectedDeviceName = null,
                             connectedDeviceAddress = null,
+                            isGloryFitProtocol = false,
+                            isAppleDeviceWarning = false,
                             services = emptyList()
                         )
                     }
                 }
             }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            appendLog("MTU aktif: $mtu (status=$status)")
+            _state.update { it.copy(mtuSize = mtu) }
+            finishCurrentTask(gatt)
         }
 
         @SuppressLint("MissingPermission")
@@ -169,21 +200,20 @@ class Gtr3BleManager(private val context: Context) {
                 return
             }
 
-            readQueue.clear()
+            resetSessionRefs()
             val discovered = gatt.services.map { service ->
                 val svcUuid = service.uuid.toString().lowercase()
                 val chars = service.characteristics.map { ch ->
                     val chUuid = ch.uuid.toString().lowercase()
-                    val props = formatProperties(ch.properties)
-                    if (shouldAutoRead(chUuid) && (ch.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
-                        readQueue.add(ch)
-                    }
-                    if (chUuid == CHAR_HEART_RATE && (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
-                        enableNotification(gatt, ch)
+                    when (chUuid) {
+                        CHAR_GF_CMD_WRITE -> cmdWriteChar = ch
+                        CHAR_GF_CMD_NOTIFY -> cmdNotifyChar = ch
+                        CHAR_GF_DATA_WRITE -> dataWriteChar = ch
+                        CHAR_GF_DATA_NOTIFY -> dataNotifyChar = ch
                     }
                     DiscoveredCharacteristic(
                         uuid = chUuid,
-                        properties = props,
+                        properties = formatProperties(ch.properties),
                         label = labelForCharacteristic(chUuid)
                     )
                 }
@@ -197,22 +227,67 @@ class Gtr3BleManager(private val context: Context) {
             val looksLikeApple = discovered.any {
                 it.uuid.startsWith("d0611e78") || it.uuid.startsWith("9fa480e0") || it.uuid.startsWith("7905f431")
             }
+            val isGloryFit = cmdWriteChar != null && cmdNotifyChar != null
+
             if (looksLikeApple) {
-                appendLog("Peringatan: UUID Apple terdeteksi — kemungkinan ini iPhone/iPad, bukan Aolon GTR3")
+                appendLog("Peringatan: UUID Apple terdeteksi — bukan Aolon GTR3")
             }
-            appendLog("Ditemukan ${discovered.size} layanan GATT pada perangkat")
+            if (isGloryFit) {
+                appendLog("Protokol GloryFit/UTE (55FF/56FF) terdeteksi! Menyiapkan sinkronisasi...")
+            } else {
+                appendLog("Ditemukan ${discovered.size} layanan GATT")
+            }
+
             _state.update {
                 it.copy(
-                    connectionStatus = if (looksLikeApple) {
-                        "Terhubung ke perangkat Apple (${discovered.size} layanan)"
-                    } else {
-                        "Terhubung (${discovered.size} layanan)"
+                    connectionStatus = when {
+                        isGloryFit -> "Terhubung · Protokol Aolon GTR3 Aktif"
+                        looksLikeApple -> "Terhubung ke perangkat Apple (bukan jam)"
+                        else -> "Terhubung (${discovered.size} layanan)"
                     },
                     isAppleDeviceWarning = looksLikeApple,
+                    isGloryFitProtocol = isGloryFit,
                     services = discovered
                 )
             }
-            processNextRead(gatt)
+
+            // Enqueue safe initialization tasks
+            if (isGloryFit) {
+                enqueueTask(gatt, GattTask.RequestMtu(247))
+                cmdNotifyChar?.let { enqueueTask(gatt, GattTask.EnableNotify(it)) }
+                dataNotifyChar?.let { enqueueTask(gatt, GattTask.EnableNotify(it)) }
+                cmdWriteChar?.let {
+                    if ((it.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
+                        enqueueTask(gatt, GattTask.Read(it))
+                    }
+                }
+                dataWriteChar?.let {
+                    if ((it.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
+                        enqueueTask(gatt, GattTask.Read(it))
+                    }
+                }
+                // Safe read-only probes: firmware version (A1), battery (A2), online dial config (26 01)
+                enqueueGloryFitCommand(gatt, byteArrayOf(0xA1.toByte()), "Query Firmware (A1)")
+                enqueueGloryFitCommand(gatt, byteArrayOf(0xA2.toByte()), "Query Baterai (A2)")
+                enqueueGloryFitCommand(gatt, byteArrayOf(0x26, 0x01), "Query Dial Config (26 01)")
+            } else {
+                // Standard BLE fallback reads
+                gatt.services.forEach { svc ->
+                    svc.characteristics.forEach { ch ->
+                        val uuid = ch.uuid.toString().lowercase()
+                        if (shouldAutoReadStandard(uuid) &&
+                            (ch.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0
+                        ) {
+                            enqueueTask(gatt, GattTask.Read(ch))
+                        }
+                        if (uuid == CHAR_HEART_RATE &&
+                            (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+                        ) {
+                            enqueueTask(gatt, GattTask.EnableNotify(ch))
+                        }
+                    }
+                }
+            }
         }
 
         @Deprecated("Deprecated in API 33")
@@ -225,7 +300,7 @@ class Gtr3BleManager(private val context: Context) {
                 @Suppress("DEPRECATION")
                 handleCharacteristicValue(characteristic.uuid.toString().lowercase(), characteristic.value)
             }
-            processNextRead(gatt)
+            finishCurrentTask(gatt)
         }
 
         override fun onCharacteristicRead(
@@ -237,7 +312,24 @@ class Gtr3BleManager(private val context: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 handleCharacteristicValue(characteristic.uuid.toString().lowercase(), value)
             }
-            processNextRead(gatt)
+            finishCurrentTask(gatt)
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            finishCurrentTask(gatt)
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            appendLog("Notify aktif di ${descriptor.characteristic.uuid.toString().take(8)} (status=$status)")
+            finishCurrentTask(gatt)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -256,6 +348,38 @@ class Gtr3BleManager(private val context: Context) {
         ) {
             handleCharacteristicValue(characteristic.uuid.toString().lowercase(), value)
         }
+    }
+
+    /** Public safe GloryFit actions triggered by user buttons in DeviceScreen. */
+    fun refreshWatchTelemetry() {
+        val gatt = activeGatt ?: return
+        enqueueGloryFitCommand(gatt, byteArrayOf(0xA1.toByte()), "Query Firmware (A1)")
+        enqueueGloryFitCommand(gatt, byteArrayOf(0xA2.toByte()), "Query Baterai (A2)")
+        enqueueGloryFitCommand(gatt, byteArrayOf(0x26, 0x01), "Query Dial Config (26 01)")
+        latestStepsAccumulator = 0
+        enqueueGloryFitCommand(gatt, byteArrayOf(0xB2.toByte(), 0xFA.toByte()), "Fetch Steps (B2 FA)")
+    }
+
+    fun syncWatchTime() {
+        val gatt = activeGatt ?: return
+        val cal = Calendar.getInstance()
+        val year = cal.get(Calendar.YEAR)
+        val payload = byteArrayOf(
+            0xA3.toByte(),
+            ((year shr 8) and 0xFF).toByte(),
+            (year and 0xFF).toByte(),
+            (cal.get(Calendar.MONTH) + 1).toByte(),
+            cal.get(Calendar.DAY_OF_MONTH).toByte(),
+            cal.get(Calendar.HOUR_OF_DAY).toByte(),
+            cal.get(Calendar.MINUTE).toByte(),
+            cal.get(Calendar.SECOND).toByte()
+        )
+        enqueueGloryFitCommand(gatt, payload, "Sync Waktu HP → Jam (A3)")
+    }
+
+    fun queryDialConfig() {
+        val gatt = activeGatt ?: return
+        enqueueGloryFitCommand(gatt, byteArrayOf(0x26, 0x01), "Query Dial Config (26 01)")
     }
 
     @SuppressLint("MissingPermission")
@@ -373,7 +497,7 @@ class Gtr3BleManager(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
-        readQueue.clear()
+        resetSessionRefs()
         if (hasBlePermissions()) {
             runCatching { activeGatt?.disconnect() }
             runCatching { activeGatt?.close() }
@@ -385,17 +509,22 @@ class Gtr3BleManager(private val context: Context) {
                 connectedDeviceName = null,
                 connectedDeviceAddress = null,
                 isAppleDeviceWarning = false,
+                isGloryFitProtocol = false,
                 manufacturerName = null,
                 modelNumber = null,
                 firmwareRevision = null,
+                featureBitmapHex = null,
+                maxDataPacketLen = null,
+                dialConfigHex = null,
                 batteryPercent = null,
+                isCharging = false,
                 heartRateBpm = null,
+                stepsToday = null,
                 services = emptyList()
             )
         }
     }
 
-    /** Counts vendor-specific writable characteristics that might be used for custom dial transfer. */
     fun findCandidateVendorWriteCharacteristics(): List<DiscoveredCharacteristic> {
         return _state.value.services
             .filterNot { it.uuid.startsWith("000018") }
@@ -408,14 +537,18 @@ class Gtr3BleManager(private val context: Context) {
     fun exportGattReport(): String {
         val s = _state.value
         return buildString {
-            appendLine("=== Aolon GTR3 BLE GATT Report ===")
+            appendLine("=== Aolon GTR3 BLE & Protocol Report ===")
             appendLine("Device: ${s.connectedDeviceName ?: "Tidak terhubung"}")
             appendLine("Address: ${s.connectedDeviceAddress ?: "-"}")
-            appendLine("Manufacturer: ${s.manufacturerName ?: "-"}")
-            appendLine("Model: ${s.modelNumber ?: "-"}")
-            appendLine("Firmware: ${s.firmwareRevision ?: "-"}")
-            appendLine("Battery: ${s.batteryPercent?.let { "$it%" } ?: "-"}")
+            appendLine("Protocol: ${if (s.isGloryFitProtocol) "GloryFit/UTE (55FF/56FF)" else "Standard/Unknown"}")
+            appendLine("MTU: ${s.mtuSize}")
+            appendLine("Firmware (A1): ${s.firmwareRevision ?: "-"}")
+            appendLine("Battery (A2): ${s.batteryPercent?.let { "$it%${if (s.isCharging) " (charging)" else ""}" } ?: "-"}")
+            appendLine("Steps Today (B2): ${s.stepsToday ?: "-"}")
             appendLine("Heart Rate: ${s.heartRateBpm?.let { "$it BPM" } ?: "-"}")
+            appendLine("Feature Bitmap (33F1): ${s.featureBitmapHex ?: "-"}")
+            appendLine("Max Data Packet (34F1): ${s.maxDataPacketLen ?: "-"}")
+            appendLine("Dial Config (26 01): ${s.dialConfigHex ?: "-"}")
             appendLine()
             appendLine("Services (${s.services.size}):")
             s.services.forEach { svc ->
@@ -430,33 +563,82 @@ class Gtr3BleManager(private val context: Context) {
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun processNextRead(gatt: BluetoothGatt) {
-        if (!hasBlePermissions()) return
-        val next = readQueue.pollFirst() ?: return
-        runCatching { gatt.readCharacteristic(next) }
+    private fun enqueueGloryFitCommand(gatt: BluetoothGatt, payload: ByteArray, label: String) {
+        val target = cmdWriteChar ?: return
+        val noResp = (target.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0 &&
+            (target.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) == 0
+        enqueueTask(gatt, GattTask.Write(target, payload, noResp, label))
+    }
+
+    private fun enqueueTask(gatt: BluetoothGatt, task: GattTask) {
+        gattQueue.add(task)
+        if (!isQueueBusy) {
+            runNextTask(gatt)
+        }
+    }
+
+    private fun finishCurrentTask(gatt: BluetoothGatt) {
+        isQueueBusy = false
+        mainHandler.postDelayed({ runNextTask(gatt) }, 60L)
     }
 
     @SuppressLint("MissingPermission")
-    private fun enableNotification(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-        if (!hasBlePermissions()) return
-        runCatching {
-            gatt.setCharacteristicNotification(characteristic, true)
-            val descriptor = characteristic.getDescriptor(UUID.fromString(DESCRIPTOR_CCCD)) ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-            } else {
-                @Suppress("DEPRECATION")
-                descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                gatt.writeDescriptor(descriptor)
+    private fun runNextTask(gatt: BluetoothGatt) {
+        if (!hasBlePermissions() || activeGatt !== gatt) return
+        val next = gattQueue.pollFirst() ?: return
+        isQueueBusy = true
+        val started = runCatching {
+            when (next) {
+                is GattTask.RequestMtu -> gatt.requestMtu(next.mtu)
+                is GattTask.Read -> gatt.readCharacteristic(next.ch)
+                is GattTask.EnableNotify -> {
+                    gatt.setCharacteristicNotification(next.ch, true)
+                    val descriptor = next.ch.getDescriptor(UUID.fromString(DESCRIPTOR_CCCD))
+                    if (descriptor == null) {
+                        false
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == 0
+                    } else {
+                        @Suppress("DEPRECATION")
+                        descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        @Suppress("DEPRECATION")
+                        gatt.writeDescriptor(descriptor)
+                    }
+                }
+                is GattTask.Write -> {
+                    appendLog("TX → ${next.label}: ${next.payload.toHex()}")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val writeType = if (next.noResponse) {
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        } else {
+                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        }
+                        gatt.writeCharacteristic(next.ch, next.payload, writeType) == 0
+                    } else {
+                        @Suppress("DEPRECATION")
+                        next.ch.writeType = if (next.noResponse) {
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        } else {
+                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        }
+                        @Suppress("DEPRECATION")
+                        next.ch.value = next.payload
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(next.ch)
+                    }
+                }
             }
+        }.getOrDefault(false)
+
+        if (!started) {
+            isQueueBusy = false
+            mainHandler.postDelayed({ runNextTask(gatt) }, 60L)
         }
     }
 
     private fun handleCharacteristicValue(uuid: String, bytes: ByteArray?) {
         if (bytes == null || bytes.isEmpty()) return
-        val hex = bytes.joinToString(" ") { String.format("%02X", it) }
+        val hex = bytes.toHex()
 
         _state.update { current ->
             val updatedServices = current.services.map { svc ->
@@ -493,18 +675,99 @@ class Gtr3BleManager(private val context: Context) {
                         next = next.copy(heartRateBpm = hr)
                     }
                 }
+                CHAR_GF_CMD_WRITE -> {
+                    next = next.copy(featureBitmapHex = hex)
+                }
+                CHAR_GF_DATA_WRITE -> {
+                    val maxLen = if (bytes.size >= 2) {
+                        ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+                    } else null
+                    next = next.copy(maxDataPacketLen = maxLen)
+                }
+                CHAR_GF_CMD_NOTIFY, CHAR_GF_DATA_NOTIFY -> {
+                    next = parseGloryFitNotify(next, bytes, hex)
+                }
             }
             next
         }
     }
 
-    private fun appendLog(line: String) {
-        _state.update { current ->
-            current.copy(logLines = (listOf(line) + current.logLines).take(30))
+    private fun parseGloryFitNotify(state: BleUiState, bytes: ByteArray, hex: String): BleUiState {
+        val op = bytes[0].toInt() and 0xFF
+        appendLog("RX ← 0x${op.toString(16).uppercase()}: $hex")
+
+        return when (op) {
+            // A1 <ascii firmware version>
+            0xA1 -> {
+                val payload = if (bytes.size > 2 && bytes[1] == 0x01.toByte()) {
+                    bytes.copyOfRange(2, bytes.size)
+                } else if (bytes.size > 1) {
+                    bytes.copyOfRange(1, bytes.size)
+                } else return state
+                val fw = payload.takeWhile { (it.toInt() and 0xFF) in 32..126 }.toByteArray().decodeToString().trim()
+                if (fw.isNotEmpty()) state.copy(firmwareRevision = fw) else state
+            }
+            // A2 <pct> [01=charging]
+            0xA2 -> {
+                if (bytes.size >= 2) {
+                    val pct = (bytes[1].toInt() and 0xFF).coerceIn(0, 100)
+                    val charging = bytes.size >= 3 && bytes[2] == 0x01.toByte()
+                    state.copy(batteryPercent = pct, isCharging = charging)
+                } else state
+            }
+            // A3 ack (echoed time)
+            0xA3 -> {
+                appendLog("Waktu jam berhasil disinkronkan!")
+                state
+            }
+            // 26 01 ... Online Dial Config response (read-only!)
+            0x26 -> {
+                state.copy(dialConfigHex = hex)
+            }
+            // F7 03 ... <hr> or F7 04 ... summary
+            0xF7 -> {
+                if (bytes.size >= 9 && bytes[1] == 0x03.toByte()) {
+                    val hr = bytes[8].toInt() and 0xFF
+                    if (hr in 30..240) state.copy(heartRateBpm = hr) else state
+                } else state
+            }
+            // B2 hourly step record (18 bytes) or B2 FD end marker
+            0xB2 -> {
+                if (bytes.size >= 2 && (bytes[1].toInt() and 0xFF) == 0xFD) {
+                    state.copy(stepsToday = latestStepsAccumulator)
+                } else if (bytes.size >= 8) {
+                    val cal = Calendar.getInstance()
+                    val recDay = bytes[4].toInt() and 0xFF
+                    val steps = ((bytes[6].toInt() and 0xFF) shl 8) or (bytes[7].toInt() and 0xFF)
+                    if (recDay == cal.get(Calendar.DAY_OF_MONTH) && steps in 0..100000) {
+                        latestStepsAccumulator += steps
+                        state.copy(stepsToday = latestStepsAccumulator)
+                    } else state
+                } else state
+            }
+            else -> state
         }
     }
 
-    private fun shouldAutoRead(uuid: String): Boolean =
+    private fun resetSessionRefs() {
+        gattQueue.clear()
+        isQueueBusy = false
+        cmdWriteChar = null
+        cmdNotifyChar = null
+        dataWriteChar = null
+        dataNotifyChar = null
+        latestStepsAccumulator = 0
+    }
+
+    private fun appendLog(line: String) {
+        _state.update { current ->
+            current.copy(logLines = (listOf(line) + current.logLines).take(40))
+        }
+    }
+
+    private fun ByteArray.toHex(): String = joinToString(" ") { String.format("%02X", it) }
+
+    private fun shouldAutoReadStandard(uuid: String): Boolean =
         uuid == CHAR_BATTERY || uuid == CHAR_MANUFACTURER || uuid == CHAR_MODEL || uuid == CHAR_FIRMWARE
 
     private fun formatProperties(props: Int): List<String> = buildList {
@@ -516,6 +779,9 @@ class Gtr3BleManager(private val context: Context) {
     }
 
     private fun labelForService(uuid: String): String = when {
+        uuid.startsWith("000055ff") -> "Aolon/GloryFit Command (55FF)"
+        uuid.startsWith("000056ff") -> "Aolon/GloryFit Data (56FF)"
+        uuid.startsWith("0000ff12") -> "Vendor Aux/OTA Channel (FF12)"
         uuid.startsWith("00001800") -> "Generic Access"
         uuid.startsWith("00001801") -> "Generic Attribute"
         uuid.startsWith("0000180a") -> "Device Information"
@@ -524,16 +790,14 @@ class Gtr3BleManager(private val context: Context) {
         uuid.startsWith("d0611e78") -> "Apple Continuity Service (bukan jam)"
         uuid.startsWith("9fa480e0") -> "Apple Nearby Service (bukan jam)"
         uuid.startsWith("7905f431") -> "Apple ANCS Service"
-        uuid.startsWith("0000feea") -> "Vendor Wearable (FEEA / Da Fit-style)"
-        uuid.startsWith("0000fee7") -> "Vendor Wearable (FEE7 / Realtek-style)"
-        uuid.startsWith("0000fee0") -> "Vendor Wearable (FEE0 / Mi-style)"
-        uuid.startsWith("0000ae00") || uuid.startsWith("0000ae30") -> "JieLi Wearable / OTA Service"
-        uuid.startsWith("6e400001") -> "Nordic UART Service"
-        uuid.startsWith("0000ff00") || uuid.startsWith("0000fff0") -> "OEM Custom Service"
         else -> "Custom / Proprietary"
     }
 
     private fun labelForCharacteristic(uuid: String): String = when (uuid) {
+        CHAR_GF_CMD_WRITE -> "GF Command Write / Feature Bitmap"
+        CHAR_GF_CMD_NOTIFY -> "GF Command Notify"
+        CHAR_GF_DATA_WRITE -> "GF Data Write / Max Packet Len"
+        CHAR_GF_DATA_NOTIFY -> "GF Data Notify"
         CHAR_BATTERY -> "Battery Level"
         CHAR_MANUFACTURER -> "Manufacturer Name"
         CHAR_MODEL -> "Model Number"
@@ -550,6 +814,12 @@ class Gtr3BleManager(private val context: Context) {
     companion object {
         private const val SCAN_TIMEOUT_MS = 12_000L
         private const val DESCRIPTOR_CCCD = "00002902-0000-1000-8000-00805f9b34fb"
+
+        private const val CHAR_GF_CMD_WRITE = "000033f1-0000-1000-8000-00805f9b34fb"
+        private const val CHAR_GF_CMD_NOTIFY = "000033f2-0000-1000-8000-00805f9b34fb"
+        private const val CHAR_GF_DATA_WRITE = "000034f1-0000-1000-8000-00805f9b34fb"
+        private const val CHAR_GF_DATA_NOTIFY = "000034f2-0000-1000-8000-00805f9b34fb"
+
         private const val CHAR_BATTERY = "00002a19-0000-1000-8000-00805f9b34fb"
         private const val CHAR_HEART_RATE = "00002a37-0000-1000-8000-00805f9b34fb"
         private const val CHAR_MANUFACTURER = "00002a29-0000-1000-8000-00805f9b34fb"
