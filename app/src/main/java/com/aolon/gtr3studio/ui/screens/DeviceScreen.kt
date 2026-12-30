@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Watch
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +84,10 @@ fun DeviceScreen(
     val enableBtLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
+        bleManager.refreshEnvironmentState()
+    }
+
+    LaunchedEffect(Unit) {
         bleManager.refreshEnvironmentState()
     }
 
@@ -160,6 +166,25 @@ fun DeviceScreen(
                     }
                 }
 
+                if (bleState.isAppleDeviceWarning) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(WatchOrange.copy(alpha = 0.14f))
+                            .border(1.dp, WatchOrange.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = WatchOrange, modifier = Modifier.size(18.dp))
+                        Text(
+                            "Ini terdeteksi sebagai perangkat Apple (iPhone/iPad), bukan Aolon GTR3. Pilih jam Aolon kamu dari daftar Ter-pair atau putuskan dulu dari app resmi Aolon lalu Scan ulang.",
+                            style = MaterialTheme.typography.labelSmall.copy(color = TextPrimary)
+                        )
+                    }
+                }
+
                 if (bleState.lastError != null) {
                     Text(bleState.lastError, style = MaterialTheme.typography.labelMedium.copy(color = WatchRed))
                 }
@@ -204,6 +229,62 @@ fun DeviceScreen(
                             Text("Putuskan", color = WatchRed)
                         }
                     }
+                }
+            }
+        }
+
+        // Already paired (bonded) devices — helpful when Aolon app hides watch from BLE scan
+        if (bleState.bondedDevices.isNotEmpty()) {
+            item {
+                Text(
+                    "PERANGKAT TER-PAIR DI HP (${bleState.bondedDevices.size})",
+                    style = MaterialTheme.typography.labelSmall.copy(color = WatchBlue)
+                )
+            }
+            items(bleState.bondedDevices, key = { "bonded-${it.address}" }) { dev ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(SurfaceCard)
+                        .border(
+                            width = 1.dp,
+                            color = if (dev.isLikelyGtr3) WatchGreen.copy(alpha = 0.65f) else SurfaceStroke,
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                        .clickable { bleManager.connect(dev.address) }
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Watch,
+                        contentDescription = null,
+                        tint = if (dev.isLikelyGtr3) WatchGreen else TextSecondary
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(dev.name, style = MaterialTheme.typography.titleMedium)
+                            if (dev.isLikelyGtr3) {
+                                Text(
+                                    "PAIRED",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = OledBlack,
+                                        fontSize = 9.sp
+                                    ),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(WatchGreen)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        Text(dev.address, style = MaterialTheme.typography.labelMedium)
+                    }
+                    Text("Inspect", style = MaterialTheme.typography.labelSmall.copy(color = WatchGreen))
                 }
             }
         }

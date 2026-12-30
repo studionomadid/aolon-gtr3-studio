@@ -50,10 +50,12 @@ data class BleUiState(
     val isBluetoothEnabled: Boolean = false,
     val hasPermissions: Boolean = false,
     val isScanning: Boolean = false,
+    val bondedDevices: List<ScannedWatch> = emptyList(),
     val scannedDevices: List<ScannedWatch> = emptyList(),
     val connectionStatus: String = "Belum terhubung",
     val connectedDeviceName: String? = null,
     val connectedDeviceAddress: String? = null,
+    val isAppleDeviceWarning: Boolean = false,
     val batteryPercent: Int? = null,
     val heartRateBpm: Int? = null,
     val manufacturerName: String? = null,
@@ -89,7 +91,7 @@ class Gtr3BleManager(private val context: Context) {
             val device = result.device ?: return
             val rawName = runCatching { device.name }.getOrNull()
                 ?: result.scanRecord?.deviceName
-                ?: "Perangkat BLE"
+                ?: "Perangkat BLE (tanpa nama)"
             val address = device.address ?: return
             val lower = rawName.lowercase()
             val isLikelyGtr3 = lower.contains("aolon") || lower.contains("gtr") || lower.contains("watch")
@@ -122,8 +124,10 @@ class Gtr3BleManager(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             val deviceName = if (hasBlePermissions()) {
-                runCatching { gatt.device.name }.getOrNull() ?: "Aolon Watch"
-            } else "Aolon Watch"
+                runCatching { gatt.device.name }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Perangkat BLE (tanpa nama)"
+            } else "Perangkat BLE (tanpa nama)"
 
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
@@ -190,10 +194,21 @@ class Gtr3BleManager(private val context: Context) {
                 )
             }
 
-            appendLog("Ditemukan ${discovered.size} layanan GATT pada jam")
+            val looksLikeApple = discovered.any {
+                it.uuid.startsWith("d0611e78") || it.uuid.startsWith("9fa480e0") || it.uuid.startsWith("7905f431")
+            }
+            if (looksLikeApple) {
+                appendLog("Peringatan: UUID Apple terdeteksi — kemungkinan ini iPhone/iPad, bukan Aolon GTR3")
+            }
+            appendLog("Ditemukan ${discovered.size} layanan GATT pada perangkat")
             _state.update {
                 it.copy(
-                    connectionStatus = "Terhubung (${discovered.size} layanan)",
+                    connectionStatus = if (looksLikeApple) {
+                        "Terhubung ke perangkat Apple (${discovered.size} layanan)"
+                    } else {
+                        "Terhubung (${discovered.size} layanan)"
+                    },
+                    isAppleDeviceWarning = looksLikeApple,
                     services = discovered
                 )
             }
@@ -243,12 +258,36 @@ class Gtr3BleManager(private val context: Context) {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun refreshEnvironmentState() {
+        val permsOk = hasBlePermissions()
+        val bonded = if (permsOk && bluetoothAdapter != null) {
+            runCatching {
+                bluetoothAdapter.bondedDevices.orEmpty().map { dev ->
+                    val name = runCatching { dev.name }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Perangkat Ter-pair (tanpa nama)"
+                    val lower = name.lowercase()
+                    val likely = lower.contains("aolon") || lower.contains("gtr") || lower.contains("watch")
+                    ScannedWatch(
+                        name = name,
+                        address = dev.address,
+                        rssi = 0,
+                        isLikelyGtr3 = likely
+                    )
+                }.sortedWith(
+                    compareByDescending<ScannedWatch> { it.isLikelyGtr3 }
+                        .thenBy { it.name.lowercase() }
+                )
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
         _state.update {
             it.copy(
                 isBluetoothAvailable = bluetoothAdapter != null,
                 isBluetoothEnabled = bluetoothAdapter?.isEnabled == true,
-                hasPermissions = hasBlePermissions()
+                hasPermissions = permsOk,
+                bondedDevices = bonded
             )
         }
     }
@@ -345,6 +384,12 @@ class Gtr3BleManager(private val context: Context) {
                 connectionStatus = "Belum terhubung",
                 connectedDeviceName = null,
                 connectedDeviceAddress = null,
+                isAppleDeviceWarning = false,
+                manufacturerName = null,
+                modelNumber = null,
+                firmwareRevision = null,
+                batteryPercent = null,
+                heartRateBpm = null,
                 services = emptyList()
             )
         }
@@ -427,7 +472,13 @@ class Gtr3BleManager(private val context: Context) {
                     val level = bytes[0].toInt() and 0xFF
                     next = next.copy(batteryPercent = level.coerceIn(0, 100))
                 }
-                CHAR_MANUFACTURER -> next = next.copy(manufacturerName = bytes.decodeToString().trim())
+                CHAR_MANUFACTURER -> {
+                    val mfg = bytes.decodeToString().trim()
+                    next = next.copy(
+                        manufacturerName = mfg,
+                        isAppleDeviceWarning = next.isAppleDeviceWarning || mfg.contains("Apple", ignoreCase = true)
+                    )
+                }
                 CHAR_MODEL -> next = next.copy(modelNumber = bytes.decodeToString().trim())
                 CHAR_FIRMWARE -> next = next.copy(firmwareRevision = bytes.decodeToString().trim())
                 CHAR_HEART_RATE -> {
@@ -470,7 +521,15 @@ class Gtr3BleManager(private val context: Context) {
         uuid.startsWith("0000180a") -> "Device Information"
         uuid.startsWith("0000180d") -> "Heart Rate Service"
         uuid.startsWith("0000180f") -> "Battery Service"
-        uuid.startsWith("0000feea") || uuid.startsWith("0000fee7") || uuid.startsWith("0000fee0") -> "Vendor Wearable Service"
+        uuid.startsWith("d0611e78") -> "Apple Continuity Service (bukan jam)"
+        uuid.startsWith("9fa480e0") -> "Apple Nearby Service (bukan jam)"
+        uuid.startsWith("7905f431") -> "Apple ANCS Service"
+        uuid.startsWith("0000feea") -> "Vendor Wearable (FEEA / Da Fit-style)"
+        uuid.startsWith("0000fee7") -> "Vendor Wearable (FEE7 / Realtek-style)"
+        uuid.startsWith("0000fee0") -> "Vendor Wearable (FEE0 / Mi-style)"
+        uuid.startsWith("0000ae00") || uuid.startsWith("0000ae30") -> "JieLi Wearable / OTA Service"
+        uuid.startsWith("6e400001") -> "Nordic UART Service"
+        uuid.startsWith("0000ff00") || uuid.startsWith("0000fff0") -> "OEM Custom Service"
         else -> "Custom / Proprietary"
     }
 
