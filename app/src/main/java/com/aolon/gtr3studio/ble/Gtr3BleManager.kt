@@ -263,7 +263,7 @@ class Gtr3BleManager(private val context: Context) {
         val permsOk = hasBlePermissions()
         val bonded = if (permsOk && bluetoothAdapter != null) {
             runCatching {
-                bluetoothAdapter.bondedDevices.orEmpty().map { dev ->
+                bluetoothAdapter?.bondedDevices.orEmpty().map { dev ->
                     val name = runCatching { dev.name }.getOrNull()
                         ?.takeIf { it.isNotBlank() }
                         ?: "Perangkat Ter-pair (tanpa nama)"
